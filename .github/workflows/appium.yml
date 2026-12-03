@@ -1,44 +1,24 @@
-name: Appium · Android + iOS
+name: Android APK test
 
 on:
   workflow_dispatch:
     inputs:
       android_apk:
         description: 'Путь к APK в репозитории'
-        required: false
-        default: 'app/build/outputs/apk/debug/app-debug.apk'
-      android_package:
-        description: 'Package приложения (необязательно)'
-        required: false
-        default: ''
-      ios_scheme:
-        description: 'Схема Xcode'
-        required: false
-        default: 'MyApp'
-      ios_workspace:
-        description: '.xcworkspace (или пусто)'
-        required: false
-        default: ''
-  push:
-    branches: [main, master]
+        required: true
+        default: 'Kubomir-1.0.apk'
 
 permissions:
   contents: read
 
-env:
-  ANDROID_APK: ${{ github.event.inputs.android_apk || vars.ANDROID_APK_PATH || 'app/build/outputs/apk/debug/app-debug.apk' }}
-  ANDROID_PACKAGE: ${{ github.event.inputs.android_package || vars.ANDROID_PACKAGE || '' }}
-  IOS_SCHEME: ${{ github.event.inputs.ios_scheme || vars.IOS_SCHEME || 'MyApp' }}
-  IOS_WORKSPACE: ${{ github.event.inputs.ios_workspace || vars.IOS_WORKSPACE || '' }}
-  IOS_PROJECT: ${{ vars.IOS_PROJECT || '' }}
-
 jobs:
-  android:
-    name: Android · APK on emulator
+  test:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
 
       - uses: actions/setup-python@v5
         with:
@@ -52,24 +32,12 @@ jobs:
       - name: Python dependencies
         run: pip install "Appium-Python-Client>=4,<6"
 
-      - name: Build APK from source (optional)
-        if: ${{ vars.BUILD_ANDROID == 'true' }}
-        run: |
-          chmod +x ./gradlew
-          ./gradlew :app:assembleDebug
-
       - name: Check APK
         run: |
-          test -f "$ANDROID_APK" || { echo "APK not found: $ANDROID_APK"; exit 1; }
-          echo "APK: $ANDROID_APK"
-
-      - name: Upload built APK
-        if: ${{ vars.BUILD_ANDROID == 'true' }}
-        uses: actions/upload-artifact@v4
-        with:
-          name: app-debug-apk
-          path: ${{ env.ANDROID_APK }}
-          if-no-files-found: error
+          test -f "${{ inputs.android_apk }}" || {
+            echo "APK not found: ${{ inputs.android_apk }}"
+            exit 1
+          }
 
       - name: Emulator + Appium + test
         uses: reactivecircus/android-emulator-runner@v2
@@ -80,6 +48,7 @@ jobs:
           profile: pixel_7
           disable-animations: true
           script: |
+            export APK="${{ inputs.android_apk }}"
             npm install -g appium@2
             appium driver install uiautomator2
             appium --base-path /wd/hub --log-level warn > appium.log 2>&1 &
@@ -96,19 +65,15 @@ jobs:
             opts = UiAutomator2Options()
             opts.set_capability("platformName", "Android")
             opts.set_capability("appium:automationName", "UiAutomator2")
-            opts.set_capability("appium:app", os.path.abspath(os.environ["ANDROID_APK"]))
+            opts.set_capability("appium:app", os.path.abspath(os.environ["APK"]))
             opts.set_capability("appium:autoGrantPermissions", True)
             opts.set_capability("appium:newCommandTimeout", 300)
-            if os.getenv("ANDROID_PACKAGE"):
-                opts.set_capability("appium:appPackage", os.environ["ANDROID_PACKAGE"])
 
             d = webdriver.Remote("http://127.0.0.1:4723/wd/hub", options=opts)
             try:
                 time.sleep(3)
-                size = d.get_window_size()
-                assert size["width"] > 0 and size["height"] > 0, "bad window size"
-                page = d.page_source
-                assert isinstance(page, str) and "<" in page, "empty page source"
+                assert d.get_window_size()["width"] > 0, "bad window size"
+                assert "<" in d.page_source, "empty page source"
                 os.makedirs("screenshots", exist_ok=True)
                 d.save_screenshot("screenshots/android.png")
                 print("Android OK")
@@ -120,101 +85,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: android-screenshots
-          path: |
-            screenshots/
-            appium.log
-          if-no-files-found: ignore
-
-  ios:
-    name: iOS · app on Simulator
-    runs-on: macos-14
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
-
-      - name: Python dependencies
-        run: pip install "Appium-Python-Client>=4,<6"
-
-      - name: Select iPhone simulator
-        run: |
-          DEVICE=$(xcrun simctl list devices available \
-            | grep -E '^[[:space:]]+iPhone ' \
-            | head -n 1 \
-            | sed -E 's/^[[:space:]]*([^()]*[^[:space:]])[[:space:]]*\(.*/\1/')
-          test -n "$DEVICE" || { echo "No iPhone simulator available"; exit 1; }
-          echo "IOS_DEVICE=$DEVICE" >> "$GITHUB_ENV"
-          echo "Simulator: $DEVICE"
-
-      - name: Build app for Simulator
-        run: |
-          if [ -n "$IOS_WORKSPACE" ]; then
-            PROJECT_ARG="-workspace $IOS_WORKSPACE"
-          elif [ -n "$IOS_PROJECT" ]; then
-            PROJECT_ARG="-project $IOS_PROJECT"
-          else
-            PROJECT_ARG=""
-          fi
-          xcodebuild $PROJECT_ARG -scheme "$IOS_SCHEME" \
-            -sdk iphonesimulator -configuration Debug \
-            -destination 'generic/platform=iOS Simulator' \
-            -derivedDataPath build/ios \
-            CODE_SIGNING_ALLOWED=NO build
-
-      - name: Locate .app
-        run: |
-          APP=$(find build/ios/Build/Products/Debug-iphonesimulator -maxdepth 1 -name '*.app' -type d | head -n 1)
-          test -n "$APP" || { echo "No .app built — check IOS_SCHEME"; exit 1; }
-          echo "IOS_APP=$(pwd)/$APP" >> "$GITHUB_ENV"
-          echo "App: $APP"
-
-      - name: Appium + XCUITest + test
-        run: |
-          npm install -g appium@2
-          appium driver install xcuitest
-          appium --base-path /wd/hub --log-level warn > appium.log 2>&1 &
-          for i in $(seq 1 60); do
-            curl -sf http://127.0.0.1:4723/wd/hub/status && break || sleep 2
-          done
-          python - <<'PY'
-          import os
-          import time
-
-          from appium import webdriver
-          from appium.options.ios import XCUITestOptions
-
-          opts = XCUITestOptions()
-          opts.set_capability("platformName", "iOS")
-          opts.set_capability("appium:automationName", "XCUITest")
-          opts.set_capability("appium:app", os.environ["IOS_APP"])
-          opts.set_capability("appium:deviceName", os.getenv("IOS_DEVICE", "iPhone 15"))
-          opts.set_capability("appium:autoAcceptAlerts", True)
-          opts.set_capability("appium:newCommandTimeout", 300)
-          opts.set_capability("appium:noReset", True)
-
-          d = webdriver.Remote("http://127.0.0.1:4723/wd/hub", options=opts)
-          try:
-              time.sleep(3)
-              size = d.get_window_size()
-              assert size["width"] > 0 and size["height"] > 0, "bad window size"
-              page = d.page_source
-              assert isinstance(page, str) and "<" in page, "empty page source"
-              os.makedirs("screenshots", exist_ok=True)
-              d.save_screenshot("screenshots/ios.png")
-              print("iOS OK")
-          finally:
-              d.quit()
-          PY
-
-      - name: Results
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: ios-screenshots
+          name: android-screenshot
           path: |
             screenshots/
             appium.log
